@@ -1,309 +1,325 @@
-from flask import Flask, request, redirect, flash, render_template_string, jsonify
+from flask import Flask, render_template_string, request, redirect, flash, session, url_for
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
-from datetime import datetime
+from datetime import datetime, timedelta
+import re
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'secret123'
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///database.db'
+app.secret_key = "secret123"
 
+# Session config
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=1)
+app.config['SESSION_COOKIE_SAMESITE'] = "Lax"
+app.config['SESSION_COOKIE_SECURE'] = False
+
+# Database
+app.config['SQLALCHEMY_DATABASE_URI'] = "sqlite:///database.db"
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 db = SQLAlchemy(app)
+
+# Login Manager
 login_manager = LoginManager(app)
+login_manager.login_view = "login"
+login_manager.session_protection = "strong"
 
 # ================= MODELS =================
-class User(UserMixin, db.Model):
+class User(db.Model, UserMixin):
     id = db.Column(db.Integer, primary_key=True)
     phone = db.Column(db.String(20), unique=True)
     id_number = db.Column(db.String(20))
     password = db.Column(db.String(200))
     balance = db.Column(db.Float, default=0.0)
 
+class QRCode(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    code = db.Column(db.String(200), unique=True)
+    amount = db.Column(db.Float)
+    used = db.Column(db.Boolean, default=False)
+
 class Transaction(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer)
     amount = db.Column(db.Float)
     type = db.Column(db.String(50))
-    recipient = db.Column(db.String(50))
-    status = db.Column(db.String(50))
+    recipient = db.Column(db.String(20))
+    status = db.Column(db.String(20))
     date = db.Column(db.DateTime, default=datetime.utcnow)
-
-class QRCode(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    code = db.Column(db.String(200))
-    amount = db.Column(db.Float)
-    used = db.Column(db.Boolean, default=False)
 
 @login_manager.user_loader
 def load_user(user_id):
     return User.query.get(int(user_id))
 
-with app.app_context():
-    db.create_all()
-
 # ================= STYLE =================
 STYLE = """
 <style>
-body{margin:0;font-family:'Segoe UI';background:linear-gradient(135deg,#0d47a1,#1976d2);color:white;}
-.container{max-width:420px;margin:auto;padding:20px;padding-bottom:80px;}
-.card{background:rgba(255,255,255,0.12);backdrop-filter:blur(15px);padding:20px;border-radius:20px;margin-bottom:15px;}
-h1,h2,h3{text-align:center;}
-.balance{font-size:28px;text-align:center;font-weight:bold;}
-button{width:100%;padding:16px;border:none;border-radius:14px;margin-top:10px;font-size:16px;font-weight:bold;background:linear-gradient(45deg,#ff5252,#d32f2f);color:white;}
-.bundle-btn{background:linear-gradient(45deg,#42a5f5,#1e88e5);}
-input{width:100%;padding:14px;border-radius:12px;border:none;margin-bottom:10px;}
-.scanner-box{border:3px dashed white;border-radius:15px;padding:10px;margin-top:10px;text-align:center;}
-.bottom-nav{position:fixed;bottom:0;left:0;right:0;background:#0d47a1;display:flex;justify-content:space-around;padding:10px;}
-.bottom-nav a{color:white;text-decoration:none;font-size:12px;}
-.msg{text-align:center;color:yellow;}
+body{margin:0;font-family:sans-serif;background:#0a1f44;color:white}
+.container{padding:15px;text-align:center}
+.card{background:white;color:black;padding:20px;border-radius:20px;margin-top:20px}
+input{width:100%;padding:18px;margin:10px 0;border-radius:15px;border:none;font-size:16px}
+button{width:100%;padding:20px;margin:12px 0;border-radius:30px;border:none;font-size:18px;font-weight:bold;background:#0044cc;color:white}
+.balance{font-size:26px;margin:15px}
+.scanner-box{border:6px solid red;border-radius:20px;padding:10px;margin-top:10px}
+.bundle{background:#eee;color:black;padding:14px;margin:5px;border-radius:12px}
+.dropdown{display:none}
+.link{color:blue;font-weight:bold}
 </style>
 """
 
 # ================= SPLASH =================
 @app.route('/')
 def splash():
-    return render_template_string(STYLE + """
-<div style="height:100vh;display:flex;justify-content:center;align-items:center;">
-<h1>SCAN YOUR AIRTIME</h1>
-</div>
-<script>setTimeout(()=>window.location='/login',2000)</script>
-""")
+    return render_template_string("""
+    <div style="background:#0044cc;height:100vh;color:white;display:flex;align-items:center;justify-content:center;">
+        <h1>SCAN YOUR AIRTIME</h1>
+    </div>
+    <script>setTimeout(()=>{window.location='/login'},2000)</script>
+    """)
 
 # ================= LOGIN =================
 @app.route('/login', methods=['GET','POST'])
 def login():
-    if request.method=='POST':
-        user=User.query.filter_by(phone=request.form['phone']).first()
-        if user and check_password_hash(user.password,request.form['password']):
-            login_user(user)
+    if request.method == 'POST':
+        phone = request.form.get('phone', '').strip()
+        password = request.form.get('password', '')
+
+        user = User.query.filter_by(phone=phone).first()
+
+        if not user or not user.password:
+            flash("User not found or password not set")
+            return redirect('/login')
+
+        if check_password_hash(user.password, password):
+            login_user(user, remember=True)
+            session.permanent = True
             return redirect('/dashboard')
-        flash("Invalid login")
+        else:
+            flash("Wrong password")
+            return redirect('/login')
+
+    return render_template_string(STYLE + """ 
+    <div class="container">
+        <div class="card">
+            <h2>Login</h2>
+            <form method="POST">
+                <input name="phone" placeholder="Phone Number" required>
+                <input name="password" type="password" placeholder="Password" required>
+                <button>Login</button>
+            </form>
+            <a class="link" href="/register">Register</a>
+            {% for m in get_flashed_messages() %}
+                <p>{{m}}</p>
+            {% endfor %}
+        </div>
+    </div>
+    """)
+
+# ================= REGISTER =================
+@app.route('/register', methods=['GET','POST'])
+def register():
+    if request.method == 'POST':
+        phone = request.form['phone'].strip()
+        id_number = request.form['id'].strip()
+        password_raw = request.form['password']
+
+        if not password_raw:
+            flash("Password cannot be empty")
+            return redirect('/register')
+
+        if User.query.filter_by(phone=phone).first():
+            flash("Already registered, please login")
+            return redirect('/login')
+
+        password_hashed = generate_password_hash(password_raw)
+        user = User(phone=phone, id_number=id_number, password=password_hashed)
+        db.session.add(user)
+        db.session.commit()
+
+        # Auto login after registration
+        login_user(user, remember=True)
+        session.permanent = True
+
+        return redirect('/dashboard')
 
     return render_template_string(STYLE + """
-<div class="container"><div class="card">
-<h1>QR CODE AIRTIME SYSTEM</h1>
-<input id="phone" placeholder="Phone" onkeyup="checkUser()">
-<input id="password" type="password" placeholder="Password">
-<button onclick="loginUser()">Login</button>
-
-<div id="registerSection">
-<h3>Register</h3>
-<input id="idn" placeholder="ID Number">
-<input id="rp" type="password" placeholder="Password">
-<button onclick="registerUser()">Register</button>
-</div>
-
-<p id="msg" class="msg"></p>
-{% for m in get_flashed_messages() %}
-<p class="msg">{{m}}</p>
-{% endfor %}
-</div></div>
-
-<script>
-function checkUser(){
-fetch('/check_user',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'phone='+phone.value})
-.then(r=>r.json()).then(d=>{
-registerSection.style.display=d.exists?'none':'block';
-msg.innerText=d.exists?'Account exists, login':'';
-});
-}
-function loginUser(){
-let f=document.createElement('form');
-f.method='POST';
-f.innerHTML=`<input name=phone value=${phone.value}><input name=password value=${password.value}>`;
-document.body.appendChild(f);f.submit();
-}
-function registerUser(){
-let f=document.createElement('form');
-f.method='POST';f.action='/register';
-f.innerHTML=`<input name=phone value=${phone.value}><input name=id_number value=${idn.value}><input name=password value=${rp.value}>`;
-document.body.appendChild(f);f.submit();
-}
-</script>
-""")
-
-@app.route('/check_user', methods=['POST'])
-def check_user():
-    return jsonify({"exists": bool(User.query.filter_by(phone=request.form['phone']).first())})
-
-@app.route('/register', methods=['POST'])
-def register():
-    if User.query.filter_by(phone=request.form['phone']).first():
-        flash("User exists")
-        return redirect('/login')
-    db.session.add(User(phone=request.form['phone'],id_number=request.form['id_number'],password=generate_password_hash(request.form['password'])))
-    db.session.commit()
-    return redirect('/login')
+    <div class="container">
+        <div class="card">
+            <h2>Register</h2>
+            <form method="POST">
+                <input name="phone" required placeholder="Phone Number">
+                <input name="id" required placeholder="ID Number">
+                <input name="password" type="password" required placeholder="Password">
+                <button>Register</button>
+            </form>
+        </div>
+    </div>
+    """)
 
 # ================= DASHBOARD =================
 @app.route('/dashboard')
 @login_required
 def dashboard():
     return render_template_string(STYLE + """
-<div class="container">
-<h1>QR CODE AIRTIME SYSTEM</h1>
+    <div class="container">
+        <h2>QR CODE AIRTIME SYSTEM</h2>
+        <div class="balance">Balance: ${{current_user.balance}}</div>
+        <button onclick="location.href='/scan'">Load Airtime</button>
+        <button onclick="location.href='/send'">Buy For Someone</button>
+        <button onclick="location.href='/history'">History</button>
 
-<div class="card">
-<div class="balance">${{balance}}</div>
-</div>
+        <h3>Bundles</h3>
+        <button onclick="toggle('fb')">Facebook</button>
+        <div id="fb" class="dropdown">
+            <div class="bundle">$1 Daily</div>
+            <div class="bundle">$5 Weekly</div>
+            <div class="bundle">$10 Monthly</div>
+        </div>
 
-<div class="card">
-<button onclick="location.href='/scan'">📷 Load Airtime</button>
-<button onclick="location.href='/send_qr'">📤 Buy for Someone</button>
-<button onclick="location.href='/history'">📜 History</button>
-</div>
+        <button onclick="toggle('wa')">WhatsApp</button>
+        <div id="wa" class="dropdown">
+            <div class="bundle">$1 Daily</div>
+            <div class="bundle">$5 Weekly</div>
+            <div class="bundle">$10 Monthly</div>
+        </div>
 
-<div class="card">
-<h3 onclick="toggle('b')">📦 Bundles ▼</h3>
-<div id="b" style="display:none;">
-<form method="POST" action="/buy_bundle">
-<button name="bundle" value="Facebook Daily" class="bundle-btn">Facebook Daily - $1</button>
-<button name="bundle" value="WhatsApp Weekly" class="bundle-btn">WhatsApp Weekly - $3</button>
-<button name="bundle" value="Instagram Monthly" class="bundle-btn">Instagram Monthly - $5</button>
-<button name="bundle" value="TikTok Daily" class="bundle-btn">TikTok Daily - $1</button>
-</form>
-</div>
-</div>
+        <button onclick="location.href='/logout'">Logout</button>
+    </div>
 
-<button onclick="location.href='/logout'">Logout</button>
-</div>
+    <script>
+    function toggle(id){
+        let e=document.getElementById(id);
+        e.style.display = e.style.display=='block' ? 'none' : 'block';
+    }
+    </script>
+    """)
 
-<script>
-function toggle(id){
-let el=document.getElementById(id);
-el.style.display=el.style.display==='block'?'none':'block';
-}
-</script>
-""", balance=current_user.balance)
-
-# ================= SCAN =================
+# ================= LOAD AIRTIME =================
 @app.route('/scan', methods=['GET','POST'])
 @login_required
 def scan():
-    if request.method=='POST':
-        data=request.form['qr_data']
-        if '|' not in data:
+    if request.method == 'POST':
+        data = request.form.get('qr_data')
+        if not data or '|' not in data:
             flash("INVALID QR")
             return redirect('/scan')
 
-        code,amount=data.split('|')
-        amount=float(amount)
-
-        existing=QRCode.query.filter_by(code=code).first()
+        code, amount = data.split('|')
+        existing = QRCode.query.filter_by(code=code).first()
         if existing and existing.used:
             flash("USED VOUCHER")
             return redirect('/scan')
 
         if not existing:
-            db.session.add(QRCode(code=code,amount=amount,used=True))
+            db.session.add(QRCode(code=code, amount=amount, used=True))
         else:
-            existing.used=True
+            existing.used = True
 
-        current_user.balance+=amount
+        current_user.balance += float(amount)
+        db.session.add(Transaction(
+            user_id=current_user.id,
+            amount=amount,
+            type="LOAD",
+            status="SUCCESS"
+        ))
         db.session.commit()
-
-        flash("AIRTIME LOADED")
+        flash("Airtime Loaded")
         return redirect('/dashboard')
 
     return render_template_string(STYLE + """
-<div class="container"><div class="card">
-<h2>Scan Airtime</h2>
-<div class="scanner-box"><div id="reader"></div></div>
-<form method="POST" id="f"><input type="hidden" name="qr_data" id="qr"></form>
-</div></div>
+    <div class="container">
+        <div class="card">
+            <h2>Scan Airtime</h2>
+            <div class="scanner-box"><div id="reader"></div></div>
+            <form method="POST" id="f">
+                <input type="hidden" name="qr_data" id="qr">
+            </form>
+        </div>
+    </div>
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    <script>
+    function onScanSuccess(t){
+        document.getElementById("qr").value=t;
+        document.getElementById("f").submit();
+    }
+    new Html5QrcodeScanner("reader",{fps:10,qrbox:250}).render(onScanSuccess);
+    </script>
+    """)
 
-<script src="https://unpkg.com/html5-qrcode"></script>
-<script>
-function onScanSuccess(t){qr.value=t;f.submit();}
-new Html5QrcodeScanner("reader",{fps:10,qrbox:250}).render(onScanSuccess);
-</script>
-""")
-
-# ================= SEND =================
-@app.route('/send_qr', methods=['GET','POST'])
+# ================= BUY FOR SOMEONE =================
+@app.route('/send', methods=['GET','POST'])
 @login_required
-def send_qr():
-    if request.method=='POST':
-        recipient=request.form['phone']
-        data=request.form['qr_data']
-
-        if '|' not in data:
+def send():
+    if request.method == 'POST':
+        phone = request.form['phone'].strip()
+        data = request.form.get('qr_data')
+        if not data or '|' not in data:
             flash("INVALID QR")
-            return redirect('/send_qr')
+            return redirect('/send')
 
-        code,amount=data.split('|')
-        amount=float(amount)
-
-        user=User.query.filter_by(phone=recipient).first()
-        if not user:
-            flash("User not found")
-            return redirect('/send_qr')
-
-        if current_user.balance<amount:
+        code, amount = data.split('|')
+        if current_user.balance < float(amount):
             flash("Insufficient balance")
-            return redirect('/send_qr')
+            return redirect('/send')
 
-        user.balance+=amount
-        current_user.balance-=amount
-
-        db.session.add(Transaction(user_id=current_user.id,amount=amount,type="transfer",recipient=recipient,status="SUCCESS"))
+        current_user.balance -= float(amount)
+        db.session.add(Transaction(
+            user_id=current_user.id,
+            amount=amount,
+            type="SEND",
+            recipient=phone,
+            status="SUCCESS"
+        ))
         db.session.commit()
-
         flash("Sent successfully")
         return redirect('/dashboard')
 
     return render_template_string(STYLE + """
-<div class="container"><div class="card">
-<h2>Send Airtime</h2>
-<input name="phone" form="f" placeholder="Recipient Phone">
-<div class="scanner-box"><div id="reader"></div></div>
-<form method="POST" id="f"><input type="hidden" name="qr_data" id="qr"></form>
-</div></div>
-
-<script src="https://unpkg.com/html5-qrcode"></script>
-<script>
-function onScanSuccess(t){qr.value=t;f.submit();}
-new Html5QrcodeScanner("reader",{fps:10,qrbox:250}).render(onScanSuccess);
-</script>
-""")
+    <div class="container">
+        <div class="card">
+            <h2>Buy For Someone</h2>
+            <form method="POST" id="f">
+                <input name="phone" placeholder="Recipient Phone" required>
+                <input type="hidden" name="qr_data" id="qr">
+            </form>
+            <div class="scanner-box"><div id="reader"></div></div>
+        </div>
+    </div>
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    <script>
+    function onScanSuccess(t){
+        document.getElementById("qr").value=t;
+        document.getElementById("f").submit();
+    }
+    new Html5QrcodeScanner("reader",{fps:10,qrbox:250}).render(onScanSuccess);
+    </script>
+    """)
 
 # ================= HISTORY =================
 @app.route('/history')
 @login_required
 def history():
-    txns=Transaction.query.filter_by(user_id=current_user.id).all()
-    html="".join([f"<p>${t.amount} - {t.type} - {t.recipient} - {t.status}</p>" for t in txns])
-    return render_template_string(STYLE + f"""
-<div class="container"><div class="card">
-<h2>History</h2>{html}
-</div>
-<button onclick="location.href='/dashboard'">Back</button>
-</div>
-""")
-
-# ================= BUNDLES =================
-@app.route('/buy_bundle', methods=['POST'])
-@login_required
-def buy_bundle():
-    bundle=request.form['bundle']
-    price=1 if "Daily" in bundle else 3 if "Weekly" in bundle else 5
-
-    if current_user.balance<price:
-        flash("Insufficient balance")
-        return redirect('/dashboard')
-
-    current_user.balance-=price
-    db.session.add(Transaction(user_id=current_user.id,amount=price,type="bundle",recipient=bundle,status="SUCCESS"))
-    db.session.commit()
-
-    flash(bundle+" activated")
-    return redirect('/dashboard')
+    txns = Transaction.query.filter_by(user_id=current_user.id).all()
+    return render_template_string(STYLE + """
+    <div class="container">
+        <h2>Transaction History</h2>
+        {% for t in txns %}
+            <div class="card">
+                {{t.type}} - ${{t.amount}} - {{t.status}}
+            </div>
+        {% endfor %}
+    </div>
+    """, txns=txns)
 
 # ================= LOGOUT =================
 @app.route('/logout')
+@login_required
 def logout():
     logout_user()
     return redirect('/login')
 
-if __name__ == '__main__':
+# ================= INIT =================
+with app.app_context():
+    db.create_all()
+
+if __name__ == "__main__":
     app.run(debug=True)
